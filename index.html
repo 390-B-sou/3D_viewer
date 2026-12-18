@@ -50,9 +50,12 @@ details#hist{margin-bottom:8px;border:1px solid var(--line);border-radius:11px;b
 .hdel{padding:7px 10px;min-height:36px;color:#e8a0a0}
 .lrepb{flex:none;min-width:48px;min-height:36px;padding:7px 8px;text-align:center;color:#9fe3d8;font-variant-numeric:tabular-nums}
 .hitem.on .hsel{background:#244a49;border-color:#39716b}
+#gltfAnimButtons button.gltfAnimActive{background:#244a49;border-color:#39716b;color:#baf3e9}
+.autoCtlRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0;padding:6px 0;border-bottom:1px solid #ffffff12;font-size:12px;color:#cfd6e2}
+.autoCtlRow:last-child{border-bottom:0}.autoCtlName{flex:1;min-width:130px;overflow-wrap:anywhere}.autoCtlRow input[type=range]{width:110px;flex:0 1 110px}.autoCtlNote{font-size:11px;color:#929bad;margin:4px 0}
 
-details#plist,details#morphBox,details#groundBox,details#viewBox,details#springBox{margin-bottom:8px;border:1px solid var(--line);border-radius:11px;background:#1a1d26}
-#plist summary,#morphBox summary,#groundBox summary,#viewBox summary,#springBox summary{padding:9px 12px;cursor:pointer;font-size:13px;color:#cfd6e2}
+details#plist,details#morphBox,details#groundBox,details#viewBox,details#springBox,details#gltfAnimBox,details#autoControlBox{margin-bottom:8px;border:1px solid var(--line);border-radius:11px;background:#1a1d26}
+#plist summary,#morphBox summary,#groundBox summary,#viewBox summary,#springBox summary,#gltfAnimBox summary,#autoControlBox summary{padding:9px 12px;cursor:pointer;font-size:13px;color:#cfd6e2}
 .lbody{padding:0 8px 8px}
 .lhead{display:flex;gap:6px;align-items:center;margin-bottom:6px}
 select{flex:1;min-width:0;background:#262a35;color:#f4f5f8;border:1px solid var(--line);border-radius:11px;padding:8px 10px;font:inherit;min-height:38px}
@@ -114,6 +117,12 @@ input[type=search]{-webkit-user-select:text;user-select:text}
     <button id="autoRotate">自動回転 OFF</button>
     <button id="dock">縦置きへ</button>
   </div>
+  <details id="gltfAnimBox" hidden><summary id="gltfAnimSum">モデル内アニメーション</summary>
+    <div class="lbody"><div class="row" id="gltfAnimButtons"></div><div class="muted" id="gltfAnimInfo">GLB/VRMに含まれるアニメーションを再生します。</div></div>
+  </details>
+  <details id="autoControlBox" hidden><summary id="autoControlSum">モデルの機能（自動検出）</summary>
+    <div class="lbody" id="autoControlBody"></div>
+  </details>
   <div class="row"><b>表情</b>
     <div id="expr">
       <button data-exp="neutral">通常</button><button data-exp="happy">笑顔</button><button data-exp="angry">怒り</button>
@@ -277,6 +286,13 @@ let isPanDrag = false; // マウスの右/中ドラッグ・Shift+ドラッグ�
 let currentMotionFile = null; // 選択中のモーションファイル（モデル未読込でも保持）
 let currentModelFile = null; // 選択中のモデルファイル
 let playback = {mixer: null, action: null, done: false}; // 再生状態 {mixer, action, done, frozen}
+let gltfClips = []; // GLB/VRM本体に内蔵されたアニメーション
+let gltfMixer = null, gltfAction = null;
+let autoControlMaterials = []; // 自動検出した発光マテリアル
+let autoControlNodes = []; // extras等から検出した表示切替パーツ
+let autoFlameNodes = []; // 揺らぎを補助する炎ノード
+let autoFlameLight = null; // ビューアー側で補う炎用ライト
+let autoFlameTime = 0;
 let listPlayback = null; // リスト再生の現在位置 {listId, key, n}。単体再生では null
 let savedLists = []; // 保存済みの再生リスト
 let selectedListId = null; // 選択中リストのID
@@ -686,8 +702,233 @@ function vmdToVRM(vmd,v){
 // ============================================================================
 // 3. モデルの読み込み・カメラ
 // ============================================================================
+/** GLB/VRM内蔵アニメーションのボタンを、見つかった場合だけ表示する。 */
+function renderGLTFAnimationUI() {
+  const box = byId('gltfAnimBox'), buttons = byId('gltfAnimButtons');
+  if (!box || !buttons) return;
+  buttons.replaceChildren();
+  box.hidden = !gltfClips.length;
+  byId('gltfAnimSum').textContent = `モデル内アニメーション（${gltfClips.length}）`;
+  const stop = document.createElement('button');
+  stop.type = 'button'; stop.dataset.gltfStop = '1'; stop.textContent = '停止';
+  buttons.append(stop);
+  gltfClips.forEach((clip, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.gltfAnim = String(i);
+    b.textContent = clip.name?.trim() || `アニメーション ${i + 1}`;
+    b.title = `${Math.max(0, clip.duration || 0).toFixed(2)}秒`;
+    buttons.append(b);
+  });
+  const info = byId('gltfAnimInfo');
+  if (info) info.textContent = gltfClips.length ? 'モデルに含まれている動きを再生します。再生中に別の動きを選ぶと切り替わります。' : '';
+}
+/** GLB/VRM内蔵アニメーションを停止する。 */
+function stopGLTFAnimation() {
+  if (gltfMixer) {
+    gltfMixer.stopAllAction();
+    gltfMixer.uncacheRoot(loadedObject || modelRoot);
+  }
+  gltfMixer = gltfAction = null;
+  const buttons = byId('gltfAnimButtons');
+  buttons?.querySelectorAll('button').forEach(b => b.classList.remove('gltfAnimActive'));
+}
+/** GLB/VRM内蔵アニメーションを1本再生する。 */
+function playGLTFAnimation(index) {
+  const clip = gltfClips[index];
+  if (!clip || !loadedObject) return;
+  stopGLTFAnimation();
+  gltfMixer = new THREE.AnimationMixer(loadedObject);
+  gltfAction = gltfMixer.clipAction(clip);
+  if (byId('loop').checked) gltfAction.setLoop(THREE.LoopRepeat, Infinity);
+  else { gltfAction.setLoop(THREE.LoopOnce, 1); gltfAction.clampWhenFinished = true; }
+  gltfAction.reset().play();
+  const b = byId('gltfAnimButtons')?.querySelector(`[data-gltf-anim="${index}"]`);
+  b?.classList.add('gltfAnimActive');
+  setStatus(`内蔵アニメーション：${clip.name?.trim() || `アニメーション ${index + 1}`}`);
+}
+byId('gltfAnimButtons').addEventListener('click', e => {
+  const stop = e.target.closest('button[data-gltf-stop]');
+  if (stop) { stopGLTFAnimation(); setStatus('内蔵アニメーションを停止しました'); return; }
+  const b = e.target.closest('button[data-gltf-anim]');
+  if (b) playGLTFAnimation(+b.dataset.gltfAnim);
+});
+
+/** GLB/VRMのマテリアル・extrasを調べ、簡易操作を自動生成する。 */
+function renderAutoControlUI() {
+  const box = byId('autoControlBox'), body = byId('autoControlBody');
+  if (!box || !body) return;
+  body.replaceChildren();
+  autoControlMaterials = []; autoControlNodes = []; autoFlameNodes = [];
+  if (!loadedObject) { box.hidden = true; return; }
+  const addNote = t => { const d=document.createElement('div'); d.className='autoCtlNote'; d.textContent=t; body.append(d); };
+  const addRow = (name, control) => { const r=document.createElement('div'); r.className='autoCtlRow'; const n=document.createElement('span'); n.className='autoCtlName'; n.textContent=name; r.append(n,control); body.append(r); };
+  const seenMaterials = new Set(), emissive = [];
+  loadedObject.traverse(o => {
+    const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+    for (const m of mats) if (m && !seenMaterials.has(m)) {
+      seenMaterials.add(m);
+      const e = m.emissive;
+      if (e && (e.r > 0.0001 || e.g > 0.0001 || e.b > 0.0001 || m.emissiveMap)) emissive.push(m);
+    }
+    const data = o.userData || {}, role = String(data.role || '').toLowerCase();
+    if (data.state === 'visual_effect' || data.defaultVisible === false || role === 'flame' || role === 'flame_core') {
+      autoControlNodes.push({node:o, defaultVisible:data.defaultVisible !== false, name:o.name || role || 'パーツ'});
+      if (role.includes('flame') || /flame|fire|炎/i.test(o.name || '')) autoFlameNodes.push({node:o, baseScale:o.scale.clone(), baseRotation:o.rotation.clone()});
+    }
+  });
+  // 発光材質：ON/OFF操作そのものを個別に反転できる。
+  emissive.forEach((m,i) => {
+    const base = Number.isFinite(m.emissiveIntensity) ? m.emissiveIntensity : 1;
+    let logicalOn = base > 0;
+    let inverted = false;
+    const apply = () => {
+      const actualOn = logicalOn !== inverted;
+      m.emissiveIntensity = actualOn ? base : 0;
+      toggle.textContent = actualOn ? '発光OFF' : '発光ON';
+    };
+    const toggle=document.createElement('button'); toggle.type='button';
+    toggle.addEventListener('click',()=>{ logicalOn=!logicalOn; apply(); });
+    const invert=document.createElement('input'); invert.type='checkbox';
+    const invertLabel=document.createElement('label');
+    invertLabel.style.display='inline-flex'; invertLabel.style.alignItems='center';
+    invertLabel.style.gap='4px'; invertLabel.style.whiteSpace='nowrap';
+    invertLabel.style.fontSize='11px'; invertLabel.style.color='#aeb8c8';
+    invertLabel.append(invert,document.createTextNode('操作反転'));
+    invert.addEventListener('change',()=>{
+      const actualOn = m.emissiveIntensity > 0;
+      inverted = invert.checked;
+      logicalOn = actualOn !== inverted; // チェック変更時は現在の点灯状態を維持
+      apply();
+    });
+    const wrap=document.createElement('div');
+    wrap.style.display='flex'; wrap.style.alignItems='center'; wrap.style.gap='8px';
+    wrap.append(toggle,invertLabel);
+    apply();
+    const range=document.createElement('input'); range.type='range'; range.min='0'; range.max=String(Math.max(2,base*3)); range.step='0.05'; range.value=String(base);
+    range.addEventListener('input',()=>{
+      const actualOn=Number(range.value)>0;
+      logicalOn=actualOn !== inverted;
+      m.emissiveIntensity=Number(range.value);
+      toggle.textContent=actualOn?'発光OFF':'発光ON';
+    });
+    addRow(`${m.name || `発光材質 ${i+1}`}：発光`,wrap); addRow('発光強度',range);
+    autoControlMaterials.push({material:m,base});
+  });
+  if (autoFlameNodes.length) {
+    let logicalOn=autoFlameNodes.some(f=>f.node.visible);
+    let inverted=false;
+    const flamePower=document.createElement('button');
+    const applyFlame=()=>{
+      const actualOn=logicalOn !== inverted;
+      autoFlameNodes.forEach(f=>{ f.node.visible=actualOn; });
+      flamePower.textContent=actualOn?'消灯':'点灯';
+      if (autoFlameLight && !actualOn) autoFlameLight.intensity=0;
+    };
+    flamePower.addEventListener('click',()=>{logicalOn=!logicalOn;applyFlame();});
+    const invert=document.createElement('input'); invert.type='checkbox';
+    const invertLabel=document.createElement('label');
+    invertLabel.style.display='inline-flex'; invertLabel.style.alignItems='center';
+    invertLabel.style.gap='4px'; invertLabel.style.whiteSpace='nowrap';
+    invertLabel.style.fontSize='11px'; invertLabel.style.color='#aeb8c8';
+    invertLabel.append(invert,document.createTextNode('操作反転'));
+    invert.addEventListener('change',()=>{
+      const actualOn = autoFlameNodes.some(f=>f.node.visible);
+      inverted = invert.checked;
+      logicalOn = actualOn !== inverted; // チェック変更時は現在の表示状態を維持
+      applyFlame();
+    });
+    const wrap=document.createElement('div');
+    wrap.style.display='flex'; wrap.style.alignItems='center'; wrap.style.gap='8px';
+    wrap.append(flamePower,invertLabel);
+    applyFlame();
+    addRow('炎 全体',wrap);
+  }
+  autoControlNodes.forEach((entry,i)=>{
+    // GLB側のdefaultVisible解釈が実際の意図と逆の場合に、パーツ単位で表示操作を反転できる。
+    entry.node.visible=entry.defaultVisible;
+    const b=document.createElement('button'); b.type='button';
+    let inverted=false;
+    let logicalVisible=entry.node.visible;
+    const syncLabel=()=>{ b.textContent=entry.node.visible?'表示中':'非表示'; };
+    syncLabel();
+    b.addEventListener('click',()=>{
+      logicalVisible=!logicalVisible;
+      entry.node.visible=logicalVisible !== inverted;
+      syncLabel();
+    });
+    const wrap=document.createElement('div');
+    wrap.style.display='flex'; wrap.style.alignItems='center'; wrap.style.gap='8px';
+    const invertLabel=document.createElement('label');
+    invertLabel.style.display='inline-flex'; invertLabel.style.alignItems='center'; invertLabel.style.gap='4px';
+    invertLabel.style.whiteSpace='nowrap'; invertLabel.style.fontSize='11px'; invertLabel.style.color='#aeb8c8';
+    const invert=document.createElement('input'); invert.type='checkbox';
+    invert.addEventListener('change',()=>{
+      const actualVisible=entry.node.visible;
+      inverted=invert.checked;
+      logicalVisible=actualVisible !== inverted; // チェック変更だけでは表示状態を変えない
+      syncLabel();
+    });
+    invertLabel.append(invert,document.createTextNode('表示操作を反転'));
+    wrap.append(b,invertLabel);
+    addRow(`${entry.name}：表示`,wrap);
+  });
+  if (autoFlameNodes.length) {
+    const b=document.createElement('button'); b.type='button'; b.textContent='炎の揺らぎ ON'; b.dataset.on='1'; b.dataset.autoFlicker='1';
+    b.addEventListener('click',()=>{const on=b.dataset.on!=='1';b.dataset.on=on?'1':'0';b.textContent=on?'炎の揺らぎ ON':'炎の揺らぎ OFF';});
+    addRow('簡易エフェクト',b);
+    // GLBにライトが無い場合でも、ビューアー側で炎の位置に小さな光源を補う。
+    if (!autoFlameLight) { autoFlameLight=new THREE.PointLight(0xff8a32,0,Math.max(0.4,cameraRadius*0.7),2); scene.add(autoFlameLight); }
+    addNote('炎の揺らぎと周囲への照明はビューアー側で簡易的に補っています。');
+  }
+  const count=emissive.length+autoControlNodes.length+(autoFlameNodes.length?1:0);
+  box.hidden=count===0;
+  byId('autoControlSum').textContent=`モデルの機能（${count}項目を検出）`;
+  if (!count) addNote('操作できる発光材質や表示切替パーツは見つかりませんでした。');
+}
+/** 自動生成した機能の状態を初期化し、追加ライトを破棄する。 */
+function clearAutoControls() {
+  autoControlMaterials=[]; autoControlNodes=[]; autoFlameNodes=[]; autoFlameTime=0;
+  if (autoFlameLight) { scene.remove(autoFlameLight); autoFlameLight.dispose?.(); autoFlameLight=null; }
+  const box=byId('autoControlBox'); if(box) box.hidden=true;
+  const body=byId('autoControlBody'); if(body) body.replaceChildren();
+}
+/** 炎ノードがある場合だけ、軽い周期揺らぎを追加する。 */
+function updateAutoEffects(dt) {
+  if (!autoFlameNodes.length || !autoFlameLight) return;
+  const toggle=byId('autoControlBody')?.querySelector('button[data-auto-flicker]');
+  const enabled=toggle ? toggle.dataset.on==='1' : true;
+  autoFlameTime += dt;
+  // 炎ノードの原点ではなく、実際に描画される炎メッシュ全体の中心へライトを置く。
+  // GLBによっては頂点だけを移動してノード原点が底板付近に残るため、原点追従だと光が下に残る。
+  const flameBounds = new THREE.Box3();
+  let hasFlameBounds = false;
+  for (let i=0;i<autoFlameNodes.length;i++) {
+    const f=autoFlameNodes[i], n=f.node;
+    if (!n.visible) continue;
+    const w=enabled ? (1+0.075*Math.sin(autoFlameTime*8+i)+0.035*Math.sin(autoFlameTime*13+i*2)) : 1;
+    n.scale.set(f.baseScale.x*w,f.baseScale.y*w,f.baseScale.z*w);
+    n.rotation.z=f.baseRotation.z+(enabled?0.055*Math.sin(autoFlameTime*5+i):0);
+    n.updateWorldMatrix(true,true);
+    const nodeBounds = new THREE.Box3().setFromObject(n);
+    if (!nodeBounds.isEmpty()) {
+      if (!hasFlameBounds) { flameBounds.copy(nodeBounds); hasFlameBounds=true; }
+      else flameBounds.union(nodeBounds);
+    }
+  }
+  if (hasFlameBounds) {
+    const flameCenter = flameBounds.getCenter(new THREE.Vector3());
+    autoFlameLight.position.copy(flameCenter);
+    autoFlameLight.intensity=enabled?3.0+0.9*Math.sin(autoFlameTime*9):0;
+  } else autoFlameLight.intensity=0;
+}
+
 /** 現在のモデルを破棄する（物理・ジオメトリ・テクスチャ・Object URLを解放し、状態を初期化）。 */
 function clearModel() {
+  clearAutoControls();
+  stopGLTFAnimation();
+  gltfClips = [];
+  renderGLTFAnimationUI();
   disposeMmdHelper();
   destroyPhysics(mmdPhysics);
   if (loadedObject) {
@@ -1318,6 +1559,7 @@ async function loadModelFileNow(file, historyId) {
       const objectUrl = URL.createObjectURL(file);
       objectUrls.push(objectUrl);
       const gltf = await loader.loadAsync(objectUrl);
+      gltfClips = Array.isArray(gltf.animations) ? gltf.animations : [];
       vrm = gltf.userData.vrm || null;
       loadedObject = vrm ? vrm.scene : gltf.scene;
       if (vrm) VRMUtils.rotateVRM0(vrm);
@@ -1336,6 +1578,8 @@ async function loadModelFileNow(file, historyId) {
     vrmSpringBoneManager = vrm?.springBoneManager || null;
     applyVrmPhysics();
     buildExpressionUI();
+    renderGLTFAnimationUI();
+    renderAutoControlUI();
     saveToHistory('model', file, historyId);
     if (currentMotionFile) await loadMotion(currentMotionFile, {reapply: 1}); // 選択中のモーションを新しいモデルへ再適用
   } catch (e) {
@@ -2021,6 +2265,12 @@ byId('loop').addEventListener('change', () => {
     localStorage.setItem('mvLoop', byId('loop').checked ? '1' : '0');
   } catch {}
   applyLoop(true);
+  if (gltfAction) {
+    const t = gltfAction.time, clip = gltfAction.getClip();
+    if (byId('loop').checked) gltfAction.setLoop(THREE.LoopRepeat, Infinity);
+    else { gltfAction.setLoop(THREE.LoopOnce, 1); gltfAction.clampWhenFinished = true; }
+    gltfAction.time = t;
+  }
   setStatus('ループ：' + (byId('loop').checked ? 'ON' : 'OFF'));
 });
 
@@ -4834,6 +5084,8 @@ function animate() {
     updateCamera();
   }
   releaseGaze(); // 前フレームの視線補正を戻す
+  gltfMixer?.update(dt);
+  updateAutoEffects(dt);
   vrmMixer?.update(dt);
   if (!mmdHelper) {
     blendStep(dt);
